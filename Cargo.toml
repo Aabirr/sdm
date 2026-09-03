@@ -13,8 +13,9 @@ serde_json = "1"
 percent-encoding = "2"
 ctrlc = "3"
 arboard = "3"
-iced = { version = "0.13", features = ["tokio"] }
+iced = { version = "0.13", features = ["tokio", "svg"] }
 crossbeam-channel = "0.5"
+tauri-winrt-notification = "0.2"
 rfd = "0.15"
 
 [profile.release]

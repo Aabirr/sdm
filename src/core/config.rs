@@ -1,3 +1,4 @@
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
@@ -33,6 +34,14 @@ pub fn load() -> Config {
         Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
         Err(_) => Config::default(),
     }
+}
+
+pub fn save(cfg: &Config) -> Result<()> {
+    let dir = config_dir();
+    fs::create_dir_all(&dir)?;
+    let json = serde_json::to_string_pretty(cfg)?;
+    fs::write(config_path(), json)?;
+    Ok(())
 }
 
 pub fn effective_download_dir(cfg: &Config) -> PathBuf {

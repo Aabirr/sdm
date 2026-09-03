@@ -154,6 +154,7 @@ mod tests {
                 error: None,
                 created_at: 1234567890,
                 finished_at: None,
+                last_try_at: None,
             }],
         };
         let json = serde_json::to_string(&reg).unwrap();

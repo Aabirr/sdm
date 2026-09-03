@@ -36,4 +36,6 @@ pub struct DownloadJob {
     pub error: Option<String>,
     pub created_at: u64,
     pub finished_at: Option<u64>,
+    #[serde(default)]
+    pub last_try_at: Option<u64>,
 }
