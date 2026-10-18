@@ -13,6 +13,8 @@ use crate::net::download::{self, DownloadResult};
 
 const MIN_MULTI_BYTES: u64 = 1024 * 1024;
 
+pub type ProgressCallback = Arc<dyn Fn(u64) + Send + Sync>;
+
 pub enum Mode {
     Fresh { segments: usize },
     Resume(Vec<SegmentState>),
@@ -46,6 +48,7 @@ pub fn download_multi(
     bar: ProgressBar,
     abort: Arc<AtomicBool>,
     throttle: Throttle,
+    on_progress: Option<ProgressCallback>,
 ) -> Result<MultiResult> {
     let part_path = crate::core::state::part_path(dest);
 
@@ -75,6 +78,9 @@ pub fn download_multi(
         .iter()
         .map(|_| Arc::new(AtomicU64::new(0)))
         .collect();
+    let downloaded_total = Arc::new(AtomicU64::new(
+        states.iter().map(|segment| segment.downloaded).sum(),
+    ));
     let errors: Arc<Mutex<Vec<(usize, String)>>> = Arc::new(Mutex::new(Vec::new()));
 
     let mut handles = Vec::with_capacity(states.len());
@@ -93,9 +99,16 @@ pub fn download_multi(
         let bar = bar.clone();
         let errors = errors.clone();
         let counter = downloaded_this_run[i].clone();
+        let downloaded_total = downloaded_total.clone();
         let throttle = throttle.clone();
+        let on_progress = on_progress.clone();
         handles.push(thread::spawn(move || {
-            match download::download_segment(&url, range, &part, &bar, &abort, &throttle) {
+            match download::download_segment(&url, range, &part, &bar, &abort, &throttle, |bytes| {
+                let downloaded = downloaded_total.fetch_add(bytes, Ordering::SeqCst) + bytes;
+                if let Some(callback) = &on_progress {
+                    callback(downloaded);
+                }
+            }) {
                 Ok(bytes) => {
                     counter.store(bytes, Ordering::SeqCst);
                     Ok(bytes)

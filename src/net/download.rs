@@ -1,4 +1,4 @@
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use indicatif::ProgressBar;
 use percent_encoding::percent_decode_str;
 use reqwest::blocking::Client;
@@ -150,10 +150,14 @@ pub fn download(
     url: &str,
     dest: &Path,
     abort: &AtomicBool,
+    throttle: &Throttle,
     mut progress: impl FnMut(u64, Option<u64>) -> bool,
 ) -> Result<DownloadResult> {
     let client = build_client()?;
-    let mut resp = client.get(url).send()?;
+    let mut resp = client
+        .get(url)
+        .send()
+        .with_context(|| format!("start download request for {url}"))?;
     let status = resp.status();
     if !status.is_success() {
         bail!("HTTP {}", status);
@@ -161,10 +165,12 @@ pub fn download(
     let total = resp.content_length();
 
     if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)?;
+        fs::create_dir_all(parent)
+            .with_context(|| format!("create download directory {}", parent.display()))?;
     }
     let part = state::part_path(dest);
-    let mut file = fs::File::create(&part)?;
+    let mut file = fs::File::create(&part)
+        .with_context(|| format!("create partial download {}", part.display()))?;
 
     let mut buf = vec![0u8; 128 * 1024];
     let mut downloaded: u64 = 0;
@@ -172,21 +178,25 @@ pub fn download(
         let n = match resp.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => n,
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(e).context("read download response"),
         };
-        file.write_all(&buf[..n])?;
+        throttle.wait(n as u64);
+        file.write_all(&buf[..n])
+            .with_context(|| format!("write partial download {}", part.display()))?;
         downloaded += n as u64;
         if !progress(downloaded, total) {
             break;
         }
     }
-    file.flush()?;
+    file.flush()
+        .with_context(|| format!("flush partial download {}", part.display()))?;
     drop(file);
 
     let interrupted = abort.load(Ordering::SeqCst)
         || total.map(|t| downloaded < t).unwrap_or(false);
     if !interrupted {
-        fs::rename(&part, dest)?;
+        fs::rename(&part, dest)
+            .with_context(|| format!("finalize download as {}", dest.display()))?;
         Ok(DownloadResult {
             bytes: downloaded,
             file_path: dest.to_path_buf(),
@@ -335,6 +345,7 @@ pub fn download_segment(
     bar: &ProgressBar,
     abort: &AtomicBool,
     throttle: &Throttle,
+    on_bytes: impl Fn(u64),
 ) -> Result<u64> {
     let client = Client::builder()
         .user_agent("sdm/0.1")
@@ -369,6 +380,7 @@ pub fn download_segment(
         file.write_all(&buf[..n])?;
         downloaded += n as u64;
         bar.inc(n as u64);
+        on_bytes(n as u64);
     }
 
     if downloaded < expected {

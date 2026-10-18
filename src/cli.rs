@@ -1,9 +1,11 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use clap::{Parser, Subcommand};
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::core::abort;
 use crate::core::config::{self, Config};
@@ -30,6 +32,12 @@ pub enum Command {
         out: Option<PathBuf>,
         #[arg(short = 'n', long)]
         segments: Option<usize>,
+        /// Use an existing download category instead of automatic classification.
+        #[arg(long)]
+        category: Option<String>,
+        /// Put the download in an existing named queue.
+        #[arg(long)]
+        queue: Option<String>,
     },
     List,
     Resume {
@@ -39,20 +47,84 @@ pub enum Command {
         id: u64,
     },
     ClearCompleted,
+    ClearQueue,
     RunQueue,
+    Category {
+        #[command(subcommand)]
+        command: CategoryCommand,
+    },
+    Queue {
+        #[command(subcommand)]
+        command: QueueCommand,
+    },
     Config,
     Watch,
 }
 
+#[derive(Subcommand)]
+pub enum CategoryCommand {
+    /// List configured categories and their routing rules.
+    List,
+    /// Create a category. Comma-separated extensions and sites are accepted.
+    Add {
+        name: String,
+        #[arg(long, value_delimiter = ',')]
+        extensions: Vec<String>,
+        #[arg(long = "site", value_delimiter = ',')]
+        sites: Vec<String>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    Remove {
+        name: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum QueueCommand {
+    /// List queues and their effective concurrency limits.
+    List,
+    /// Create a queue. Zero uses the global concurrency limit.
+    Add {
+        name: String,
+        #[arg(long, default_value_t = 0)]
+        max_concurrent: usize,
+    },
+    Remove {
+        name: String,
+    },
+    /// Assign a non-active download to an existing queue.
+    Move {
+        id: u64,
+        queue: String,
+    },
+}
+
 pub fn run(cli: Cli) -> Result<()> {
-    let cfg = config::load();
+    let mut cfg = config::load();
     match cli.command {
-        Command::Add { url, out, segments } => cmd_add(&url, out, segments, &cfg),
+        Command::Add {
+            url,
+            out,
+            segments,
+            category,
+            queue,
+        } => cmd_add_with_options(
+            &url,
+            out,
+            segments,
+            category.as_deref(),
+            queue.as_deref(),
+            &cfg,
+        ),
         Command::List => cmd_list(),
         Command::Resume { id } => cmd_resume(id, &cfg),
         Command::Cancel { id } => cmd_cancel(id),
         Command::ClearCompleted => cmd_clear_completed(),
+        Command::ClearQueue => cmd_clear_queue(),
         Command::RunQueue => cmd_run_queue(&cfg),
+        Command::Category { command } => cmd_category(command, &mut cfg),
+        Command::Queue { command } => cmd_queue(command, &mut cfg),
         Command::Config => cmd_show_config(&cfg),
         Command::Watch => cmd_watch(&cfg),
     }
@@ -67,8 +139,182 @@ fn count_active_jobs() -> usize {
         .count()
 }
 
+fn count_active_jobs_in_queue(queue: &str) -> usize {
+    let registry = state::load_registry();
+    registry
+        .jobs
+        .iter()
+        .filter(|job| {
+            job.status == JobStatus::Downloading && job.queue.eq_ignore_ascii_case(queue)
+        })
+        .count()
+}
+
+const PROGRESS_SAVE_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Persists just enough progress for the GUI and crash recovery without
+/// rewriting the registry for every network buffer received.
+fn progress_reporter(id: u64) -> engine::ProgressCallback {
+    let last_saved = Arc::new(Mutex::new(Instant::now() - PROGRESS_SAVE_INTERVAL));
+    Arc::new(move |downloaded_bytes| {
+        let now = Instant::now();
+        let should_save = {
+            let mut last_saved = last_saved.lock().unwrap();
+            if now.duration_since(*last_saved) < PROGRESS_SAVE_INTERVAL {
+                false
+            } else {
+                *last_saved = now;
+                true
+            }
+        };
+        if should_save {
+            if let Err(e) = update_job_state(id, |job| job.downloaded_bytes = downloaded_bytes) {
+                eprintln!("failed to save progress for job {id}: {e}");
+            }
+        }
+    })
+}
+
 fn cmd_show_config(cfg: &Config) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(cfg)?);
+    Ok(())
+}
+
+fn clean_name(name: &str, kind: &str) -> Result<String> {
+    let name = name.trim();
+    if name.is_empty() {
+        bail!("{kind} name cannot be empty");
+    }
+    Ok(name.to_owned())
+}
+
+fn cmd_category(command: CategoryCommand, cfg: &mut Config) -> Result<()> {
+    match command {
+        CategoryCommand::List => {
+            if cfg.categories.is_empty() {
+                println!("(no categories)");
+            }
+            for category in &cfg.categories {
+                let extensions = if category.extensions.is_empty() {
+                    "-".to_owned()
+                } else {
+                    category.extensions.join(",")
+                };
+                let sites = if category.site_patterns.is_empty() {
+                    "-".to_owned()
+                } else {
+                    category.site_patterns.join(",")
+                };
+                let directory = category.download_dir.as_deref().unwrap_or("default");
+                println!("{}  extensions={extensions}  sites={sites}  out={directory}", category.name);
+            }
+        }
+        CategoryCommand::Add {
+            name,
+            extensions,
+            sites,
+            out,
+        } => {
+            let name = clean_name(&name, "category")?;
+            if config::category_by_name(cfg, &name).is_some() {
+                bail!("category '{name}' already exists");
+            }
+            let extensions = extensions
+                .into_iter()
+                .map(|extension| extension.trim().trim_start_matches('.').to_ascii_lowercase())
+                .filter(|extension| !extension.is_empty())
+                .collect();
+            let site_patterns = sites
+                .into_iter()
+                .map(|site| site.trim().to_ascii_lowercase())
+                .filter(|site| !site.is_empty())
+                .collect();
+            cfg.categories.push(config::DownloadCategory {
+                name: name.clone(),
+                extensions,
+                site_patterns,
+                download_dir: out.map(|path| path.to_string_lossy().into_owned()),
+            });
+            config::save(cfg)?;
+            println!("created category '{name}'");
+        }
+        CategoryCommand::Remove { name } => {
+            let name = config::require_category(cfg, &name)?;
+            if name.eq_ignore_ascii_case("General") {
+                bail!("the General category cannot be removed");
+            }
+            cfg.categories
+                .retain(|category| !category.name.eq_ignore_ascii_case(&name));
+            config::save(cfg)?;
+            println!("removed category '{name}'");
+        }
+    }
+    Ok(())
+}
+
+fn cmd_queue(command: QueueCommand, cfg: &mut Config) -> Result<()> {
+    match command {
+        QueueCommand::List => {
+            if cfg.queues.is_empty() {
+                println!("(no queues)");
+            }
+            for queue in &cfg.queues {
+                println!(
+                    "{}  max_concurrent={} (effective {})",
+                    queue.name,
+                    queue.max_concurrent_jobs,
+                    config::queue_limit(cfg, &queue.name)
+                );
+            }
+        }
+        QueueCommand::Add {
+            name,
+            max_concurrent,
+        } => {
+            let name = clean_name(&name, "queue")?;
+            if config::queue_by_name(cfg, &name).is_some() {
+                bail!("queue '{name}' already exists");
+            }
+            cfg.queues.push(config::DownloadQueue {
+                name: name.clone(),
+                max_concurrent_jobs: max_concurrent,
+            });
+            config::save(cfg)?;
+            println!("created queue '{name}'");
+        }
+        QueueCommand::Remove { name } => {
+            let name = config::require_queue(cfg, &name)?;
+            if name.eq_ignore_ascii_case("main") {
+                bail!("the main queue cannot be removed");
+            }
+            if state::load_registry()
+                .jobs
+                .iter()
+                .any(|job| job.queue.eq_ignore_ascii_case(&name))
+            {
+                bail!("queue '{name}' still has jobs; move or clear them first");
+            }
+            cfg.queues.retain(|queue| !queue.name.eq_ignore_ascii_case(&name));
+            config::save(cfg)?;
+            println!("removed queue '{name}'");
+        }
+        QueueCommand::Move { id, queue } => {
+            let queue = config::require_queue(cfg, &queue)?;
+            let changed = state::update_registry(|registry| {
+                let job = registry.jobs.iter_mut().find(|job| job.id == id);
+                match job {
+                    Some(job) if job.status != JobStatus::Downloading => {
+                        job.queue = queue.clone();
+                        Ok(())
+                    }
+                    Some(_) => Err(anyhow!("pause job {id} before moving it to another queue")),
+                    None => Err(anyhow!("job {id} not found")),
+                }
+            })?;
+            changed?;
+            println!("moved job {id} to queue '{queue}'");
+        }
+    }
     Ok(())
 }
 
@@ -90,7 +336,18 @@ fn cmd_watch(cfg: &Config) -> Result<()> {
 }
 
 pub fn cmd_add(url: &str, out: Option<PathBuf>, segments: Option<usize>, cfg: &Config) -> Result<()> {
-    start_download(None, url, out, segments, cfg)
+    cmd_add_with_options(url, out, segments, None, None, cfg)
+}
+
+pub fn cmd_add_with_options(
+    url: &str,
+    out: Option<PathBuf>,
+    segments: Option<usize>,
+    category: Option<&str>,
+    queue: Option<&str>,
+    cfg: &Config,
+) -> Result<()> {
+    start_download(None, url, out, segments, category, queue, cfg)
 }
 
 /// Starts a download. When `existing_id` is given (queued/paused/failed job),
@@ -101,9 +358,11 @@ fn start_download(
     url_in: &str,
     out: Option<PathBuf>,
     segments: Option<usize>,
+    requested_category: Option<&str>,
+    requested_queue: Option<&str>,
     cfg: &Config,
 ) -> Result<()> {
-    let mut registry = state::load_registry();
+    let registry = state::load_registry();
     let existing = existing_id
         .and_then(|id| registry.jobs.iter().find(|j| j.id == id).cloned());
 
@@ -112,6 +371,21 @@ fn start_download(
         .map(|j| j.url.clone())
         .unwrap_or_else(|| url_in.to_string());
     let probe = download::probe(&url).context("failed to probe URL")?;
+    let inferred_name = download::resolve_filename(&probe, &url);
+    let category = match &existing {
+        Some(job) => job.category.clone(),
+        None => match requested_category {
+            Some(name) => config::require_category(cfg, name)?,
+            None => config::choose_category(cfg, &inferred_name, &url),
+        },
+    };
+    let queue = match &existing {
+        Some(job) => job.queue.clone(),
+        None => match requested_queue {
+            Some(name) => config::require_queue(cfg, name)?,
+            None => "main".to_owned(),
+        },
+    };
 
     let (dest_path, final_name) = match &existing {
         Some(job) => (
@@ -119,7 +393,7 @@ fn start_download(
             job.file_name.clone(),
         ),
         None => {
-            let (dest_dir, file_name) = resolve_dest(&out, &probe, &url, cfg);
+            let (dest_dir, file_name) = resolve_dest(&out, &inferred_name, &category, cfg);
             let dest_path = download::unique_path(&dest_dir.join(&file_name));
             let name = dest_path
                 .file_name()
@@ -132,21 +406,22 @@ fn start_download(
 
     let id = match &existing {
         Some(job) => job.id,
-        None => {
-            let id = registry.next_id;
-            registry.next_id += 1;
-            id
-        }
+        None => state::allocate_job_id()?,
     };
 
     let _claim = abort::claim(id).context("job is already being started")?;
 
     let active = count_active_jobs();
-    if active >= cfg.max_concurrent_jobs {
+    let active_in_queue = count_active_jobs_in_queue(&queue);
+    let queue_limit = config::queue_limit(cfg, &queue);
+    if active >= cfg.max_concurrent_jobs || active_in_queue >= queue_limit {
         match existing {
             Some(_) => {
                 update_job_state(id, |j| j.status = JobStatus::Queued)?;
-                println!("job {id} queued ({} active, max {})", active, cfg.max_concurrent_jobs);
+                println!(
+                    "job {id} queued ({} active overall; queue '{}' has {}/{} active)",
+                    active, queue, active_in_queue, queue_limit
+                );
             }
             None => {
                 let job = DownloadJob {
@@ -154,6 +429,8 @@ fn start_download(
                     url,
                     file_name: final_name,
                     dest_dir: dest_path.parent().unwrap().to_string_lossy().into_owned(),
+                    category,
+                    queue,
                     total_bytes: probe.content_length,
                     downloaded_bytes: 0,
                     status: JobStatus::Queued,
@@ -162,10 +439,7 @@ fn start_download(
                     finished_at: None,
                     last_try_at: None,
                 };
-                let mut fresh = state::load_registry();
-                fresh.next_id = fresh.next_id.max(id + 1);
-                fresh.jobs.push(job);
-                state::save_registry(&fresh)?;
+                state::update_registry(|fresh| fresh.jobs.push(job))?;
                 println!(
                     "queued job {id} ({} active, max {}) — run `sdm run-queue` to process",
                     active, cfg.max_concurrent_jobs
@@ -203,6 +477,8 @@ fn start_download(
                 url: url.clone(),
                 file_name: final_name.clone(),
                 dest_dir: dest_path.parent().unwrap().to_string_lossy().into_owned(),
+                category,
+                queue,
                 total_bytes: total,
                 downloaded_bytes: 0,
                 status: JobStatus::Downloading,
@@ -211,10 +487,7 @@ fn start_download(
                 finished_at: None,
                 last_try_at: Some(now),
             };
-            let mut fresh = state::load_registry();
-            fresh.next_id = fresh.next_id.max(id + 1);
-            fresh.jobs.push(job);
-            state::save_registry(&fresh)?;
+            state::update_registry(|fresh| fresh.jobs.push(job))?;
         }
     }
 
@@ -236,14 +509,19 @@ fn start_download(
             bar.clone(),
             abort_flag.clone(),
             throttle,
+            Some(progress_reporter(id)),
         )
     } else {
-        match download::download(&url, &dest_path, &abort_flag, |bytes, total| {
+        let report_progress = progress_reporter(id);
+        let progress_bar = bar.clone();
+        let progress_abort = abort_flag.clone();
+        match download::download(&url, &dest_path, &abort_flag, &throttle, move |bytes, total| {
+            report_progress(bytes);
             if let Some(t) = total {
-                bar.set_length(t);
+                progress_bar.set_length(t);
             }
-            bar.set_position(bytes);
-            !abort_flag.load(Ordering::SeqCst)
+            progress_bar.set_position(bytes);
+            !progress_abort.load(Ordering::SeqCst)
         }) {
             Ok(r) => {
                 if r.completed {
@@ -323,7 +601,7 @@ fn start_download(
 }
 
 pub fn cmd_resume(id: u64, cfg: &Config) -> Result<()> {
-    let mut registry = state::load_registry();
+    let registry = state::load_registry();
     let job = registry
         .jobs
         .iter()
@@ -341,13 +619,14 @@ pub fn cmd_resume(id: u64, cfg: &Config) -> Result<()> {
     let _claim = abort::claim(id).context("job is already being started")?;
 
     let active = count_active_jobs();
-    if active >= cfg.max_concurrent_jobs {
-        for j in &mut registry.jobs {
-            if j.id == id {
-                j.status = JobStatus::Queued;
+    let active_in_queue = count_active_jobs_in_queue(&job.queue);
+    let queue_limit = config::queue_limit(cfg, &job.queue);
+    if active >= cfg.max_concurrent_jobs || active_in_queue >= queue_limit {
+        state::update_registry(|registry| {
+            if let Some(job) = registry.jobs.iter_mut().find(|j| j.id == id) {
+                job.status = JobStatus::Queued;
             }
-        }
-        state::save_registry(&registry)?;
+        })?;
         println!(
             "job {id} queued ({} active, max {}) — run `sdm run-queue`",
             active, cfg.max_concurrent_jobs
@@ -369,20 +648,30 @@ pub fn cmd_resume(id: u64, cfg: &Config) -> Result<()> {
 
     match validation {
         ValidationResult::Changed => {
-            for j in &mut registry.jobs {
-                if j.id == id {
-                    j.status = JobStatus::Failed;
-                    j.error = Some("server file changed since pause; re-add to download fresh".into());
-                    j.finished_at = Some(state::now_unix_secs());
+            state::update_registry(|registry| {
+                if let Some(job) = registry.jobs.iter_mut().find(|j| j.id == id) {
+                    job.status = JobStatus::Failed;
+                    job.error = Some("server file changed since pause; re-add to download fresh".into());
+                    job.finished_at = Some(state::now_unix_secs());
                 }
-            }
-            state::save_registry(&registry)?;
+            })?;
             bail!("server file changed since pause; run `sdm add` again to start fresh");
         }
         ValidationResult::Unknown => {
             eprintln!("warning: cannot validate server file hasn't changed (no ETag/Last-Modified)");
         }
         ValidationResult::Unchanged => {}
+    }
+
+    // A non-range server cannot continue from a byte offset. Reuse the same
+    // job and destination, but let the normal single-download path truncate
+    // the partial file and restart it cleanly instead of issuing a Range
+    // request that is guaranteed to fail.
+    if !probe.supports_ranges {
+        eprintln!("server does not support byte ranges; restarting job {id} from the beginning");
+        state::delete_state(&dest_path)?;
+        drop(_claim);
+        return start_download(Some(id), &job.url, None, None, None, None, cfg);
     }
 
     let bar = render::progress_bar(Some(saved_state.total_bytes), &job.file_name);
@@ -410,6 +699,7 @@ pub fn cmd_resume(id: u64, cfg: &Config) -> Result<()> {
         bar.clone(),
         abort_flag,
         throttle,
+        Some(progress_reporter(id)),
     );
 
     let outcome: Result<()> = match result? {
@@ -461,7 +751,7 @@ pub fn cmd_cancel(id: u64) -> Result<()> {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
 
-    let mut registry = state::load_registry();
+    let registry = state::load_registry();
     let job = registry
         .jobs
         .iter()
@@ -476,27 +766,39 @@ pub fn cmd_cancel(id: u64) -> Result<()> {
     }
     state::delete_state(&dest_path)?;
 
-    for j in &mut registry.jobs {
-        if j.id == id {
-            j.status = JobStatus::Cancelled;
-            j.finished_at = Some(state::now_unix_secs());
+    state::update_registry(|registry| {
+        if let Some(job) = registry.jobs.iter_mut().find(|j| j.id == id) {
+            job.status = JobStatus::Cancelled;
+            job.finished_at = Some(state::now_unix_secs());
         }
-    }
-    state::save_registry(&registry)?;
+    })?;
     println!("cancelled job {id}");
     Ok(())
 }
 
 pub fn cmd_clear_completed() -> Result<()> {
-    let mut registry = state::load_registry();
-    let before = registry.jobs.len();
     // Only removes entries from the job registry; downloaded files stay on disk.
-    registry.jobs.retain(|j| j.status != JobStatus::Completed);
-    let removed = before - registry.jobs.len();
-    if removed > 0 {
-        state::save_registry(&registry)?;
-    }
+    let removed = state::update_registry(|registry| {
+        let before = registry.jobs.len();
+        registry.jobs.retain(|j| j.status != JobStatus::Completed);
+        before - registry.jobs.len()
+    })?;
     println!("cleared {removed} completed download(s)");
+    Ok(())
+}
+
+/// Removes inactive entries from the download list without interrupting a
+/// running transfer. Downloaded files and paused partial files are left on
+/// disk; this only clears the registry/history just like Clear Completed.
+pub fn cmd_clear_queue() -> Result<()> {
+    let removed = state::update_registry(|registry| {
+        let before = registry.jobs.len();
+        registry
+            .jobs
+            .retain(|job| matches!(job.status, JobStatus::Downloading | JobStatus::Paused));
+        before - registry.jobs.len()
+    })?;
+    println!("cleared {removed} inactive queue download(s)");
     Ok(())
 }
 
@@ -505,13 +807,13 @@ pub fn cmd_pause(id: u64, _url: &str, _cfg: &Config) -> Result<()> {
     // and sets the status itself. Also directly pause queued jobs.
     abort::abort(id);
 
-    let mut registry = state::load_registry();
-    for j in &mut registry.jobs {
-        if j.id == id && j.status == JobStatus::Queued {
-            j.status = JobStatus::Paused;
+    state::update_registry(|registry| {
+        if let Some(job) = registry.jobs.iter_mut().find(|j| j.id == id) {
+            if job.status == JobStatus::Queued {
+                job.status = JobStatus::Paused;
+            }
         }
-    }
-    state::save_registry(&registry)?;
+    })?;
     println!("paused job {id}");
     Ok(())
 }
@@ -521,19 +823,27 @@ pub fn cmd_pause(id: u64, _url: &str, _cfg: &Config) -> Result<()> {
 /// before a long download — a stale snapshot would clobber concurrent
 /// updates made by other jobs/threads.
 fn update_job_state<F: FnOnce(&mut DownloadJob)>(id: u64, f: F) -> Result<()> {
-    let mut registry = state::load_registry();
-    if let Some(job) = registry.jobs.iter_mut().find(|j| j.id == id) {
-        f(job);
-        state::save_registry(&registry)?;
-    }
+    state::update_registry(|registry| {
+        if let Some(job) = registry.jobs.iter_mut().find(|j| j.id == id) {
+            f(job);
+        }
+    })?;
     Ok(())
 }
 
-fn resolve_dest(out: &Option<PathBuf>, probe: &download::Probe, url: &str, cfg: &Config) -> (PathBuf, String) {
-    let file_name = download::resolve_filename(probe, url);
-    let default_dir = config::effective_download_dir(cfg);
+fn resolve_dest(
+    out: &Option<PathBuf>,
+    file_name: &str,
+    category: &str,
+    cfg: &Config,
+) -> (PathBuf, String) {
+    let default_dir = config::category_download_dir(cfg, category)
+        .unwrap_or_else(|| config::effective_download_dir(cfg));
     match out {
-        Some(p) if p.is_dir() => (p.clone(), file_name),
+        // A path without an extension is treated as a destination directory.
+        // This also makes a configured directory that has not been created yet
+        // work naturally from the GUI.
+        Some(p) if p.is_dir() || p.extension().is_none() => (p.clone(), file_name.to_owned()),
         Some(p) if p.file_name().is_some() => {
             let parent = p
                 .parent()
@@ -548,7 +858,7 @@ fn resolve_dest(out: &Option<PathBuf>, probe: &download::Probe, url: &str, cfg: 
             let name = p.file_name().unwrap().to_string_lossy().into_owned();
             (parent, name)
         }
-        _ => (default_dir, file_name),
+        _ => (default_dir, file_name.to_owned()),
     }
 }
 
@@ -560,7 +870,24 @@ pub fn cmd_run_queue(cfg: &Config) -> Result<()> {
 
     loop {
         let registry = state::load_registry();
-        let active = count_active_jobs() + started_ids.len();
+        let mut queue_loads: HashMap<String, usize> = HashMap::new();
+        let mut active = 0;
+        for job in &registry.jobs {
+            if job.status == JobStatus::Downloading {
+                active += 1;
+                *queue_loads.entry(job.queue.to_ascii_lowercase()).or_default() += 1;
+            }
+        }
+        // A started thread may not have persisted its Downloading status yet.
+        // Keep its slot reserved until this invocation completes.
+        for id in &started_ids {
+            if let Some(job) = registry.jobs.iter().find(|job| job.id == *id) {
+                if job.status != JobStatus::Downloading {
+                    active += 1;
+                    *queue_loads.entry(job.queue.to_ascii_lowercase()).or_default() += 1;
+                }
+            }
+        }
         if active >= cfg.max_concurrent_jobs {
             break;
         }
@@ -568,11 +895,20 @@ pub fn cmd_run_queue(cfg: &Config) -> Result<()> {
         let next = registry
             .jobs
             .iter()
-            .find(|j| j.status == JobStatus::Queued && !started_ids.contains(&j.id))
+            .find(|job| {
+                job.status == JobStatus::Queued
+                    && !started_ids.contains(&job.id)
+                    && queue_loads
+                        .get(&job.queue.to_ascii_lowercase())
+                        .copied()
+                        .unwrap_or(0)
+                        < config::queue_limit(cfg, &job.queue)
+            })
             .cloned();
         let Some(job) = next else { break };
 
         started_ids.push(job.id);
+        *queue_loads.entry(job.queue.to_ascii_lowercase()).or_default() += 1;
         println!("starting job {}: {}", job.id, job.url);
 
         let cfg2 = cfg.clone();
@@ -586,7 +922,7 @@ pub fn cmd_run_queue(cfg: &Config) -> Result<()> {
             let result = if has_state {
                 cmd_resume(job.id, &cfg2)
             } else {
-                start_download(Some(job.id), &job.url, None, None, &cfg2)
+                start_download(Some(job.id), &job.url, None, None, None, None, &cfg2)
             };
             if let Err(e) = result {
                 eprintln!("job {} failed: {e}", job.id);
@@ -605,35 +941,55 @@ fn cmd_list() -> Result<()> {
         println!("(no downloads)");
         return Ok(());
     }
-    println!("{:>4}  {:12}  {:>12}  {}", "ID", "STATUS", "SIZE", "FILE");
+    println!(
+        "{:>4}  {:12}  {:>12}  {:12}  {:12}  {}",
+        "ID", "STATUS", "SIZE", "CATEGORY", "QUEUE", "FILE"
+    );
     for j in &registry.jobs {
         let size = j
             .total_bytes
             .map(render::human_bytes)
             .unwrap_or_else(|| "-".to_owned());
         println!(
-            "{:>4}  {:12}  {:>12}  {}",
+            "{:>4}  {:12}  {:>12}  {:12}  {:12}  {}",
             j.id,
             j.status.as_str(),
             size,
+            j.category,
+            j.queue,
             j.file_name,
         );
     }
     Ok(())
 }
 
-pub fn add_download(url: &str, out: Option<String>, segments: u64) -> Result<()> {
+pub fn add_download_with_options(
+    url: &str,
+    out: Option<String>,
+    segments: u64,
+    category: Option<String>,
+    queue: Option<String>,
+) -> Result<()> {
     let cfg = config::load();
     let url = url.to_string();
     let out = out.map(PathBuf::from);
     let segments = Some(segments as usize);
-    
+    let category = category.filter(|value| !value.trim().is_empty());
+    let queue = queue.filter(|value| !value.trim().is_empty());
+
     std::thread::spawn(move || {
-        if let Err(e) = cmd_add(&url, out, segments, &cfg) {
+        if let Err(e) = cmd_add_with_options(
+            &url,
+            out,
+            segments,
+            category.as_deref(),
+            queue.as_deref(),
+            &cfg,
+        ) {
             eprintln!("Download failed: {}", e);
         }
     });
-    
+
     Ok(())
 }
 
@@ -692,6 +1048,54 @@ mod tests {
         }
     }
 
+    fn test_job(id: u64, status: JobStatus) -> DownloadJob {
+        DownloadJob {
+            id,
+            url: "https://example.test/file.bin".to_owned(),
+            file_name: format!("file-{id}.bin"),
+            dest_dir: "downloads".to_owned(),
+            category: "General".to_owned(),
+            queue: "main".to_owned(),
+            total_bytes: Some(10),
+            downloaded_bytes: 0,
+            status,
+            error: None,
+            created_at: 0,
+            finished_at: None,
+            last_try_at: None,
+        }
+    }
+
+    #[test]
+    fn clear_queue_keeps_only_ongoing_downloads() {
+        let _env = ENV_LOCK.lock().unwrap();
+        let tmp = std::env::temp_dir().join(format!("sdm-clear-queue-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::env::set_var("APPDATA", &tmp);
+
+        state::update_registry(|registry| {
+            registry.jobs = vec![
+                test_job(1, JobStatus::Downloading),
+                test_job(2, JobStatus::Queued),
+                test_job(3, JobStatus::Paused),
+                test_job(4, JobStatus::Completed),
+                test_job(5, JobStatus::Failed),
+            ];
+        })
+        .unwrap();
+
+        cmd_clear_queue().unwrap();
+
+        let registry = state::load_registry();
+        assert_eq!(registry.jobs.len(), 2);
+        assert_eq!(registry.jobs[0].id, 1);
+        assert_eq!(registry.jobs[0].status, JobStatus::Downloading);
+        assert_eq!(registry.jobs[1].id, 3);
+        assert_eq!(registry.jobs[1].status, JobStatus::Paused);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     #[test]
     fn test_pause_aborts_running_download() {
         let _env = ENV_LOCK.lock().unwrap();
@@ -719,7 +1123,16 @@ mod tests {
         let registry = state::load_registry();
         assert_eq!(registry.jobs.len(), 1, "job should be registered");
         let id = registry.jobs[0].id;
-        assert_eq!(registry.jobs[0].status, JobStatus::Downloading);
+        assert_eq!(
+            registry.jobs[0].status,
+            JobStatus::Downloading,
+            "download unexpectedly stopped: {:?}",
+            registry.jobs[0].error
+        );
+        assert!(
+            registry.jobs[0].downloaded_bytes > 0,
+            "active download progress should be persisted for the GUI and recovery"
+        );
 
         cmd_pause(id, "", &cfg).unwrap();
         worker.join().unwrap().unwrap();
@@ -739,6 +1152,49 @@ mod tests {
             state::load_state(&dest).unwrap().is_some(),
             "resume state must be saved"
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_resume_restarts_when_server_does_not_support_ranges() {
+        let _env = ENV_LOCK.lock().unwrap();
+        let tmp = std::env::temp_dir().join(format!("sdm-restart-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::env::set_var("APPDATA", &tmp);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || slow_server(listener));
+
+        let cfg = Config {
+            default_download_dir: Some(tmp.to_string_lossy().into_owned()),
+            ..Config::default()
+        };
+        let url = format!("http://{}/slow.bin", addr);
+
+        let worker_url = url.clone();
+        let worker_cfg = cfg.clone();
+        let worker = std::thread::spawn(move || cmd_add(&worker_url, None, Some(1), &worker_cfg));
+
+        std::thread::sleep(std::time::Duration::from_millis(1000));
+        let registry = state::load_registry();
+        let id = registry.jobs[0].id;
+        assert_eq!(registry.jobs[0].status, JobStatus::Downloading);
+
+        cmd_pause(id, "", &cfg).unwrap();
+        worker.join().unwrap().unwrap();
+
+        let dest = PathBuf::from(&registry.jobs[0].dest_dir).join(&registry.jobs[0].file_name);
+        assert!(state::load_state(&dest).unwrap().is_some());
+
+        cmd_resume(id, &cfg).unwrap();
+
+        let registry = state::load_registry();
+        assert_eq!(registry.jobs[0].status, JobStatus::Completed);
+        assert_eq!(registry.jobs[0].downloaded_bytes, BODY_LEN);
+        assert!(dest.exists());
+        assert!(state::load_state(&dest).unwrap().is_none());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

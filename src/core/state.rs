@@ -2,9 +2,12 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use super::job::DownloadJob;
 use super::segment::SegmentState;
+
+static REGISTRY_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Registry {
@@ -44,6 +47,10 @@ pub fn registry_path() -> PathBuf {
     config_dir().join("jobs.json")
 }
 
+fn registry_lock() -> &'static Mutex<()> {
+    REGISTRY_LOCK.get_or_init(|| Mutex::new(()))
+}
+
 pub fn default_download_dir() -> PathBuf {
     if let Some(p) = std::env::var_os("USERPROFILE") {
         let d = PathBuf::from(p).join("Downloads");
@@ -69,18 +76,45 @@ pub fn now_unix_secs() -> u64 {
 }
 
 pub fn load_registry() -> Registry {
+    load_registry_checked().unwrap_or_default()
+}
+
+fn load_registry_checked() -> Result<Registry> {
     let path = registry_path();
     match fs::read_to_string(&path) {
-        Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
-        Err(_) => Registry::default(),
+        Ok(text) => serde_json::from_str(&text).with_context(|| format!("parse {}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Registry::default()),
+        Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
     }
 }
 
-pub fn save_registry(reg: &Registry) -> Result<()> {
+/// Runs an in-process registry mutation as one serialized read-modify-write
+/// operation. Download workers must use this instead of independently loading
+/// and saving snapshots, which can otherwise overwrite one another.
+pub fn update_registry<T>(update: impl FnOnce(&mut Registry) -> T) -> Result<T> {
+    let _guard = registry_lock().lock().unwrap();
+    let mut registry = load_registry_checked()?;
+    let result = update(&mut registry);
+    save_registry_unlocked(&registry)?;
+    Ok(result)
+}
+
+/// Reserves a job id before a worker starts probing or downloading. Reserving
+/// the counter independently prevents concurrent additions from selecting the
+/// same id.
+pub fn allocate_job_id() -> Result<u64> {
+    update_registry(|registry| {
+        let id = registry.next_id;
+        registry.next_id = registry.next_id.saturating_add(1);
+        id
+    })
+}
+
+fn save_registry_unlocked(reg: &Registry) -> Result<()> {
     let dir = config_dir();
     fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
     let target = registry_path();
-    let tmp = target.with_extension("json.tmp");
+    let tmp = target.with_extension(format!("json.{}.tmp", std::process::id()));
     let json = serde_json::to_string_pretty(reg)?;
     fs::write(&tmp, json).with_context(|| format!("write {}", tmp.display()))?;
     fs::rename(&tmp, &target).with_context(|| format!("rename {}", target.display()))?;
@@ -148,6 +182,8 @@ mod tests {
                 url: "https://example.com/file.zip".to_string(),
                 file_name: "file.zip".to_string(),
                 dest_dir: "/tmp".to_string(),
+                category: "General".to_string(),
+                queue: "main".to_string(),
                 total_bytes: Some(1000),
                 downloaded_bytes: 500,
                 status: JobStatus::Paused,

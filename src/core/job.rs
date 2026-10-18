@@ -30,6 +30,10 @@ pub struct DownloadJob {
     pub url: String,
     pub file_name: String,
     pub dest_dir: String,
+    #[serde(default = "default_category")]
+    pub category: String,
+    #[serde(default = "default_queue")]
+    pub queue: String,
     pub total_bytes: Option<u64>,
     pub downloaded_bytes: u64,
     pub status: JobStatus,
@@ -38,4 +42,12 @@ pub struct DownloadJob {
     pub finished_at: Option<u64>,
     #[serde(default)]
     pub last_try_at: Option<u64>,
+}
+
+fn default_category() -> String {
+    "General".into()
+}
+
+fn default_queue() -> String {
+    "main".into()
 }

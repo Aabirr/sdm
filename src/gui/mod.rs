@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use iced::widget::{button, column, container, mouse_area, row, scrollable, stack, svg, text, text_input, Space};
+use iced::widget::{button, checkbox, column, container, mouse_area, row, scrollable, stack, svg, text, text_input, Space};
 use iced::{time as iced_time, window, Element, Length, Padding, Point, Size, Subscription, Task, Theme};
 
 use crate::core::job::{DownloadJob, JobStatus};
@@ -19,10 +19,10 @@ const GRID: iced::Color = iced::Color::from_rgb(0.290, 0.290, 0.290);
 const TXT: iced::Color = iced::Color::from_rgb(0.878, 0.878, 0.878);
 const TXT_DIM: iced::Color = iced::Color::from_rgb(0.620, 0.620, 0.620);
 
-const COL_SIZE: f32 = 90.0;
+const COL_SIZE: f32 = 155.0;
 const COL_STATUS: f32 = 130.0;
 const COL_BANDWIDTH: f32 = 110.0;
-const COL_REMAINING: f32 = 120.0;
+const COL_REMAINING: f32 = 135.0;
 const COL_LAST_TRY: f32 = 150.0;
 const ROW_H: f32 = 26.0;
 
@@ -110,22 +110,30 @@ struct SdmApp {
     speeds: HashMap<u64, (u64, Instant, f64)>,
     prev_status: HashMap<u64, JobStatus>,
     context_menu: Option<u64>,
+    context_menu_anchor: Option<Point>,
     cursor: Point,
     last_click: Option<(u64, Instant)>,
     show_add_dialog: bool,
     add_url: String,
     add_output_path: String,
     add_segments: String,
+    add_category: String,
+    add_queue: String,
     show_settings_dialog: bool,
     set_max_concurrent: String,
     set_default_segments: String,
     set_speed_limit: String,
     set_download_dir: String,
+    set_ask_download_dir: bool,
 }
 
 impl Default for SdmApp {
     fn default() -> Self {
         let registry = state::load_registry();
+        let cfg = crate::core::config::load();
+        let download_dir = crate::core::config::effective_download_dir(&cfg)
+            .to_string_lossy()
+            .into_owned();
         Self {
             jobs: registry.jobs,
             selected_job: None,
@@ -135,17 +143,21 @@ impl Default for SdmApp {
             speeds: HashMap::new(),
             prev_status: HashMap::new(),
             context_menu: None,
+            context_menu_anchor: None,
             cursor: Point::ORIGIN,
             last_click: None,
             show_add_dialog: false,
             add_url: String::new(),
-            add_output_path: state::default_download_dir().to_string_lossy().into_owned(),
-            add_segments: "4".to_string(),
+            add_output_path: String::new(),
+            add_segments: cfg.default_segments.to_string(),
+            add_category: String::new(),
+            add_queue: String::new(),
             show_settings_dialog: false,
-            set_max_concurrent: "3".to_string(),
-            set_default_segments: "8".to_string(),
-            set_speed_limit: "0".to_string(),
-            set_download_dir: String::new(),
+            set_max_concurrent: cfg.max_concurrent_jobs.to_string(),
+            set_default_segments: cfg.default_segments.to_string(),
+            set_speed_limit: cfg.speed_limit_kb.to_string(),
+            set_download_dir: download_dir,
+            set_ask_download_dir: cfg.ask_download_dir,
         }
     }
 }
@@ -158,11 +170,14 @@ enum Message {
     UrlChanged(String),
     OutputPathChanged(String),
     SegmentsChanged(String),
+    CategoryChanged(String),
+    QueueChanged(String),
     SubmitDownload,
     BrowseOutputPath,
     SelectJob(Option<u64>),
     SetFilter(Filter),
     ClearCompleted,
+    ClearQueue,
     SetSort(SortCol),
     CursorMoved(Point),
     ShowContextMenu(u64),
@@ -178,6 +193,7 @@ enum Message {
     SettingsSegmentsChanged(String),
     SettingsSpeedChanged(String),
     SettingsDirChanged(String),
+    SettingsAskDirToggled(bool),
     SettingsBrowse,
     SaveSettings,
     PauseJob(u64),
@@ -274,10 +290,13 @@ impl SdmApp {
                 Task::none()
             }
             Message::ShowAddDialog => {
+                let cfg = crate::core::config::load();
                 self.show_add_dialog = true;
                 self.add_url = String::new();
-                self.add_output_path = state::default_download_dir().to_string_lossy().into_owned();
-                self.add_segments = "4".to_string();
+                self.add_output_path = String::new();
+                self.add_segments = cfg.default_segments.to_string();
+                self.add_category = String::new();
+                self.add_queue = String::new();
                 Task::none()
             }
             Message::HideAddDialog => {
@@ -296,9 +315,22 @@ impl SdmApp {
                 self.add_segments = segments;
                 Task::none()
             }
+            Message::CategoryChanged(category) => {
+                self.add_category = category;
+                Task::none()
+            }
+            Message::QueueChanged(queue) => {
+                self.add_queue = queue;
+                Task::none()
+            }
             Message::BrowseOutputPath => {
+                let initial_dir = if self.add_output_path.is_empty() {
+                    crate::core::config::effective_download_dir(&crate::core::config::load())
+                } else {
+                    PathBuf::from(&self.add_output_path)
+                };
                 if let Some(path) = rfd::FileDialog::new()
-                    .set_directory(&self.add_output_path)
+                    .set_directory(initial_dir)
                     .pick_folder()
                 {
                     self.add_output_path = path.to_string_lossy().into_owned();
@@ -311,14 +343,35 @@ impl SdmApp {
                 }
 
                 let url = self.add_url.clone();
-                let output_path = if self.add_output_path.is_empty() {
-                    state::default_download_dir().to_string_lossy().into_owned()
-                } else {
-                    self.add_output_path.clone()
-                };
-                let segments = self.add_segments.parse::<u64>().unwrap_or(4);
+                let cfg = crate::core::config::load();
+                let mut output_path = (!self.add_output_path.is_empty())
+                    .then(|| self.add_output_path.clone());
 
-                if let Err(e) = crate::cli::add_download(&url, Some(output_path), segments) {
+                if output_path.is_none() && cfg.ask_download_dir {
+                    let initial_dir = crate::core::config::effective_download_dir(&cfg);
+                    if let Some(path) = rfd::FileDialog::new()
+                        .set_directory(initial_dir)
+                        .pick_folder()
+                    {
+                        output_path = Some(path.to_string_lossy().into_owned());
+                    } else {
+                        return Task::none();
+                    }
+                }
+
+                let segments = self
+                    .add_segments
+                    .parse::<u64>()
+                    .unwrap_or(cfg.default_segments as u64)
+                    .max(1);
+
+                if let Err(e) = crate::cli::add_download_with_options(
+                    &url,
+                    output_path,
+                    segments,
+                    Some(self.add_category.clone()),
+                    Some(self.add_queue.clone()),
+                ) {
                     eprintln!("Failed to add download: {}", e);
                 }
 
@@ -327,6 +380,7 @@ impl SdmApp {
             }
             Message::SelectJob(id) => {
                 self.context_menu = None;
+                self.context_menu_anchor = None;
                 if let Some(job_id) = id {
                     let now = Instant::now();
                     let is_double_click = self
@@ -353,6 +407,7 @@ impl SdmApp {
             Message::SetFilter(filter) => {
                 self.filter = filter;
                 self.context_menu = None;
+                self.context_menu_anchor = None;
                 Task::none()
             }
             Message::SetSort(col) => {
@@ -374,32 +429,40 @@ impl SdmApp {
             }
             Message::ShowContextMenu(id) => {
                 self.context_menu = Some(id);
+                // `cursor` is updated by the application's base mouse area.
+                // Capture it here so the popup stays where it was opened.
+                self.context_menu_anchor = Some(self.cursor);
                 Task::none()
             }
             Message::HideContextMenu => {
                 self.context_menu = None;
+                self.context_menu_anchor = None;
                 Task::none()
             }
             Message::ContextResume => {
                 if let Some(id) = self.context_menu.take() {
+                    self.context_menu_anchor = None;
                     return self.update(Message::ResumeJob(id));
                 }
                 Task::none()
             }
             Message::ContextStop => {
                 if let Some(id) = self.context_menu.take() {
+                    self.context_menu_anchor = None;
                     return self.update(Message::PauseJob(id));
                 }
                 Task::none()
             }
             Message::ContextDelete => {
                 if let Some(id) = self.context_menu.take() {
+                    self.context_menu_anchor = None;
                     return self.update(Message::CancelJob(id));
                 }
                 Task::none()
             }
             Message::ContextOpen => {
                 if let Some(id) = self.context_menu.take() {
+                    self.context_menu_anchor = None;
                     if let Some(job) = self.jobs.iter().find(|j| j.id == id) {
                         let path = PathBuf::from(&job.dest_dir).join(&job.file_name);
                         open_in_shell(path.as_os_str());
@@ -409,6 +472,7 @@ impl SdmApp {
             }
             Message::ContextOpenFolder => {
                 if let Some(id) = self.context_menu.take() {
+                    self.context_menu_anchor = None;
                     if let Some(job) = self.jobs.iter().find(|j| j.id == id) {
                         let path = PathBuf::from(&job.dest_dir).join(&job.file_name);
                         reveal_in_explorer(&path);
@@ -425,6 +489,7 @@ impl SdmApp {
                 self.set_download_dir = cfg.default_download_dir.clone().unwrap_or_else(|| {
                     state::default_download_dir().to_string_lossy().into_owned()
                 });
+                self.set_ask_download_dir = cfg.ask_download_dir;
                 Task::none()
             }
             Message::HideSettingsDialog => {
@@ -447,6 +512,10 @@ impl SdmApp {
                 self.set_download_dir = v;
                 Task::none()
             }
+            Message::SettingsAskDirToggled(v) => {
+                self.set_ask_download_dir = v;
+                Task::none()
+            }
             Message::SettingsBrowse => {
                 if let Some(path) = rfd::FileDialog::new()
                     .set_directory(&self.set_download_dir)
@@ -457,6 +526,7 @@ impl SdmApp {
                 Task::none()
             }
             Message::SaveSettings => {
+                let current = crate::core::config::load();
                 let cfg = crate::core::config::Config {
                     max_concurrent_jobs: self.set_max_concurrent.parse().unwrap_or(3).max(1),
                     default_segments: self.set_default_segments.parse().unwrap_or(8).max(1),
@@ -466,6 +536,9 @@ impl SdmApp {
                     } else {
                         Some(self.set_download_dir.clone())
                     },
+                    ask_download_dir: self.set_ask_download_dir,
+                    categories: current.categories,
+                    queues: current.queues,
                 };
                 if let Err(e) = crate::core::config::save(&cfg) {
                     eprintln!("Failed to save settings: {}", e);
@@ -484,6 +557,21 @@ impl SdmApp {
                 std::thread::spawn(|| {
                     if let Err(e) = crate::cli::cmd_clear_completed() {
                         eprintln!("Failed to clear completed downloads: {}", e);
+                    }
+                });
+                Task::none()
+            }
+            Message::ClearQueue => {
+                if self.selected_job.is_some_and(|id| {
+                    self.jobs
+                        .iter()
+                        .any(|job| job.id == id && !matches!(job.status, JobStatus::Downloading | JobStatus::Paused))
+                }) {
+                    self.selected_job = None;
+                }
+                std::thread::spawn(|| {
+                    if let Err(e) = crate::cli::cmd_clear_queue() {
+                        eprintln!("Failed to clear inactive downloads: {e}");
                     }
                 });
                 Task::none()
@@ -600,12 +688,13 @@ impl SdmApp {
     }
 
     fn menu_layer<'a>(&self, id: u64) -> Element<'a, Message> {
+        let anchor = self.context_menu_anchor.unwrap_or(self.cursor);
         container(self.context_menu_widget(id))
             .width(Length::Fill)
             .height(Length::Fill)
             .padding(Padding {
-                left: (self.cursor.x + 2.0).max(0.0),
-                top: (self.cursor.y + 2.0).max(0.0),
+                left: (anchor.x + 2.0).max(0.0),
+                top: (anchor.y + 2.0).max(0.0),
                 right: 0.0,
                 bottom: 0.0,
             })
@@ -687,10 +776,18 @@ impl SdmApp {
         label: &'a str,
         msg: Option<Message>,
     ) -> Element<'a, Message> {
+        let enabled = msg.is_some();
+        let color = if enabled { TXT } else { TXT_DIM };
+
         let content = column![
-            icon_widget(icon_handle, 22.0),
-            text(label).size(11).style(|_| iced::widget::text::Style {
-                color: Some(TXT),
+            svg(icon_handle)
+                .width(Length::Fixed(22.0))
+                .height(Length::Fixed(22.0))
+                .style(move |_t, _s| svg::Style {
+                    color: Some(color),
+                }),
+            text(label).size(11).style(move |_| iced::widget::text::Style {
+                color: Some(color),
             }),
         ]
         .align_x(iced::alignment::Horizontal::Center)
@@ -702,13 +799,16 @@ impl SdmApp {
                 button::Status::Hovered | button::Status::Pressed
             );
             button::Style {
-                background: hovered.then(|| iced::Background::Color(iced::Color::from_rgb(
-                    0.25, 0.25, 0.25,
-                ))),
+                background: Some(iced::Background::Color(if hovered {
+                    iced::Color::from_rgb(0.30, 0.30, 0.30)
+                } else {
+                    BG_TOOLBAR
+                })),
                 text_color: TXT,
                 border: iced::Border {
+                    color: if hovered { TXT_DIM } else { iced::Color::TRANSPARENT },
+                    width: 1.0,
                     radius: 4.0.into(),
-                    ..Default::default()
                 },
                 ..Default::default()
             }
@@ -736,6 +836,7 @@ impl SdmApp {
 
         let left = row![
             Self::tool_button(icon::clear(), "Clear Completed", Some(Message::ClearCompleted)),
+            Self::tool_button(icon::clear(), "Clear All", Some(Message::ClearQueue)),
             Self::tool_button(icon::plus(), "New URL", Some(Message::ShowAddDialog)),
             Self::tool_button(icon::play(), "Resume", resume_msg),
             Self::tool_button(icon::stop(), "Stop", stop_msg),
@@ -896,10 +997,10 @@ impl SdmApp {
     fn table_header(sort_col: SortCol, sort_dir: SortDir) -> Element<'static, Message> {
         row![
             Self::sort_header("File Name", SortCol::FileName, Length::Fill, true, sort_col, sort_dir),
-            Self::sort_header("Size", SortCol::Size, Length::Fixed(COL_SIZE), false, sort_col, sort_dir),
+            Self::sort_header("Downloaded / Total", SortCol::Size, Length::Fixed(COL_SIZE), false, sort_col, sort_dir),
             Self::sort_header("Status", SortCol::Status, Length::Fixed(COL_STATUS), false, sort_col, sort_dir),
             Self::sort_header("Bandwidth", SortCol::Bandwidth, Length::Fixed(COL_BANDWIDTH), false, sort_col, sort_dir),
-            Self::sort_header("Remaining Time", SortCol::Remaining, Length::Fixed(COL_REMAINING), false, sort_col, sort_dir),
+            Self::sort_header("Remaining", SortCol::Remaining, Length::Fixed(COL_REMAINING), false, sort_col, sort_dir),
             Self::sort_header("Last Try (z-a)", SortCol::LastTry, Length::Fixed(COL_LAST_TRY), false, sort_col, sort_dir),
         ]
         .into()
@@ -959,11 +1060,23 @@ impl SdmApp {
             JobStatus::Cancelled => ("Cancelled".to_string(), TXT_DIM),
         };
 
-        let speed = self.speeds.get(&job.id).map(|s| s.2).unwrap_or(0.0);
-        let remaining = if total > 0 && speed > 1.0 && job.status == JobStatus::Downloading {
-            format_duration(((total - job.downloaded_bytes) as f64 / speed) as u64)
+        let downloaded = job.downloaded_bytes.min(total);
+        let progress = if total > 0 {
+            format!("{} / {}", format_size(downloaded), format_size(total))
         } else {
-            String::new()
+            format!("{} / ?", format_size(job.downloaded_bytes))
+        };
+        let speed = self.speeds.get(&job.id).map(|s| s.2).unwrap_or(0.0);
+        let remaining = if total > 0 {
+            let bytes = format_size(total.saturating_sub(downloaded));
+            if speed > 1.0 && job.status == JobStatus::Downloading {
+                let eta = format_duration(((total - downloaded) as f64 / speed) as u64);
+                format!("{bytes} · {eta}")
+            } else {
+                bytes
+            }
+        } else {
+            "Unknown".to_owned()
         };
         let last_try = job
             .last_try_at
@@ -986,7 +1099,7 @@ impl SdmApp {
 
         let cells = row![
             file_cell,
-            Self::table_cell(text(format_size(total)).size(12).into(), Length::Fixed(COL_SIZE), bg, true),
+            Self::table_cell(text(progress).size(12).into(), Length::Fixed(COL_SIZE), bg, true),
             Self::table_cell(
                 text(status_str).size(12).style(move |_| iced::widget::text::Style { color: Some(status_color) }).into(),
                 Length::Fixed(COL_STATUS),
@@ -1045,8 +1158,15 @@ impl SdmApp {
             .padding(10)
             .size(16);
 
+        let cfg = crate::core::config::load();
+        let path_hint = if cfg.ask_download_dir {
+            "Output path (will prompt when empty)"
+        } else {
+            "Output path (category/default when empty)"
+        };
+
         let path_row = row![
-            text_input("Output path", &self.add_output_path)
+            text_input(path_hint, &self.add_output_path)
                 .on_input(Message::OutputPathChanged)
                 .padding(10)
                 .size(16)
@@ -1055,10 +1175,24 @@ impl SdmApp {
         ]
         .spacing(10);
 
-        let segments_input = text_input("Segments (default: 4)", &self.add_segments)
+        let segments_input = text_input("Segments", &self.add_segments)
             .on_input(Message::SegmentsChanged)
             .padding(10)
             .size(16);
+
+        let routing_row = row![
+            text_input("Category (auto)", &self.add_category)
+                .on_input(Message::CategoryChanged)
+                .padding(10)
+                .size(16)
+                .width(Length::Fill),
+            text_input("Queue (main)", &self.add_queue)
+                .on_input(Message::QueueChanged)
+                .padding(10)
+                .size(16)
+                .width(Length::Fill),
+        ]
+        .spacing(10);
 
         let buttons = row![
             button("Cancel")
@@ -1074,6 +1208,7 @@ impl SdmApp {
             url_input,
             path_row,
             segments_input,
+            routing_row,
             buttons,
         ]
         .spacing(15)
@@ -1136,6 +1271,14 @@ impl SdmApp {
         ]
         .spacing(10);
 
+        let ask_checkbox = checkbox(
+            "Always ask where to save each download",
+            self.set_ask_download_dir,
+        )
+        .on_toggle(Message::SettingsAskDirToggled)
+        .size(16)
+        .spacing(8);
+
         container(
             column![
                 text("Settings").size(20),
@@ -1145,8 +1288,9 @@ impl SdmApp {
                 segments_input,
                 label("Speed limit (KB/s, 0 = unlimited)"),
                 speed_input,
-                label("Download directory"),
+                label("Default download directory"),
                 dir_row,
+                ask_checkbox,
                 buttons,
             ]
             .spacing(8)
